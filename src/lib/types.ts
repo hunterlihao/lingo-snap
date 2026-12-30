@@ -137,6 +137,8 @@ export interface PickResult {
   candidates: PickCandidate[];
   fullscreen: boolean;
   in_titlebar: boolean;
+  hwnd: number;
+  content_hwnd: number;
 }
 
 export interface UsageBucket {
@@ -186,6 +188,8 @@ export interface OverlayInit {
   width: number;
   height: number;
   mode: string;
+  cursor_x: number;
+  cursor_y: number;
 }
 
 export interface AppInfo {

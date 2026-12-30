@@ -48,6 +48,22 @@ let pickTimer: number | null = null;
 let pickPendingPos: { x: number; y: number } | null = null;
 let lastPickAt = 0;
 
+// 控件链异步补齐：快路径先高亮整窗/内容区，UIA 控件结果到达后再收紧到控件
+let ctrlBusy = false;
+let ctrlPending: {
+  info: OverlayInit;
+  px: number;
+  py: number;
+  seq: number;
+  hwnd: number;
+  contentHwnd: number;
+} | null = null;
+// 当前快路径结果（不含控件），控件回包后与控件链合并重绘
+let lastFastCss: HoverRect[] = [];
+let lastFullscreen = false;
+// 最近一次同窗口的控件链结果（物理矩形）：指针在同一控件内移动时先复用，减少高亮闪烁
+let cachedControls: { info: OverlayInit; hwnd: number; rects: PickCandidate[] } | null = null;
+
 const hoverRect = computed<HoverRect | null>(() => {
   if (dragging.value) return null;
   const list = candidates.value;
@@ -137,6 +153,9 @@ function resetCandidates() {
   fullscreenEmpty.value = false;
   candidatesSig = "";
   levelIndex.value = 0;
+  lastFastCss = [];
+  lastFullscreen = false;
+  cachedControls = null;
 }
 
 function resetSnapState() {
@@ -152,7 +171,35 @@ function clearPickSchedule() {
   }
 }
 
-/** 立即探测指定 CSS 坐标下的候选层级链并更新高亮 */
+/** 应用新的候选层级链：去重并按矩形签名判断是否需要重置层级 */
+function applyCandidates(list: HoverRect[]) {
+  const merged: HoverRect[] = [];
+  for (const r of list) {
+    const dup = merged.some(
+      (m) =>
+        Math.abs(m.left - r.left) <= 1 &&
+        Math.abs(m.top - r.top) <= 1 &&
+        Math.abs(m.width - r.width) <= 1 &&
+        Math.abs(m.height - r.height) <= 1
+    );
+    if (!dup) merged.push(r);
+  }
+  const sig = merged
+    .map(
+      (r) =>
+        `${Math.round(r.left)},${Math.round(r.top)},${Math.round(r.width)},${Math.round(r.height)}`
+    )
+    .join("|");
+  if (sig !== candidatesSig) {
+    candidatesSig = sig;
+    levelIndex.value = 0;
+  }
+  candidates.value = merged;
+  fullscreenEmpty.value = merged.length === 0 && lastFullscreen;
+  if (levelIndex.value >= merged.length) levelIndex.value = 0;
+}
+
+/** 快路径探测：立即高亮整窗/内容区，随后异步补查 UIA 控件链收紧到控件 */
 async function pickAt(cssX: number, cssY: number) {
   const info = init.value;
   if (!info || finishing) return;
@@ -170,26 +217,68 @@ async function pickAt(cssX: number, cssY: number) {
       return;
     }
     snapDisabled.value = false;
-    const converted: HoverRect[] = [];
+    lastFullscreen = res.fullscreen;
+    const fastCss: HoverRect[] = [];
     for (const c of res.candidates) {
       const r = toCssRect(info, c);
-      if (r) converted.push(r);
+      if (r) fastCss.push(r);
     }
-    const sig = converted
-      .map(
-        (r) =>
-          `${Math.round(r.left)},${Math.round(r.top)},${Math.round(r.width)},${Math.round(r.height)}`
-      )
-      .join("|");
-    if (sig !== candidatesSig) {
-      candidatesSig = sig;
-      levelIndex.value = 0;
+    // 同一窗口内移动时，先复用上一轮包含当前光标的控件，避免高亮反复回退
+    const reusableCss: HoverRect[] = [];
+    if (cachedControls && cachedControls.info === info && cachedControls.hwnd === res.hwnd) {
+      for (const c of cachedControls.rects) {
+        if (px >= c.x && px < c.x + c.width && py >= c.y && py < c.y + c.height) {
+          const r = toCssRect(info, c);
+          if (r) reusableCss.push(r);
+        }
+      }
     }
-    candidates.value = converted;
-    fullscreenEmpty.value = converted.length === 0 && res.fullscreen;
-    if (levelIndex.value >= converted.length) levelIndex.value = 0;
+    lastFastCss = fastCss;
+    applyCandidates([...reusableCss, ...fastCss]);
+    if (!res.in_titlebar && res.hwnd) {
+      scheduleControls(info, px, py, seq, res.hwnd, res.content_hwnd);
+    }
   } catch {
     // 探测失败保持上次候选，不影响框选
+  }
+}
+
+/** 调度异步控件查询：同一时间仅一个请求在途，始终以最新位置为准 */
+function scheduleControls(
+  info: OverlayInit,
+  px: number,
+  py: number,
+  seq: number,
+  hwnd: number,
+  contentHwnd: number
+) {
+  ctrlPending = { info, px, py, seq, hwnd, contentHwnd };
+  void runControls();
+}
+
+async function runControls() {
+  if (ctrlBusy || !ctrlPending) return;
+  const job = ctrlPending;
+  ctrlPending = null;
+  ctrlBusy = true;
+  try {
+    const controls = await api.pickControlsAt(job.px, job.py, job.info, job.hwnd, job.contentHwnd);
+    if (job.seq !== pickSeq || init.value !== job.info || finishing) return;
+    cachedControls = { info: job.info, hwnd: job.hwnd, rects: controls };
+    const ctrlCss: HoverRect[] = [];
+    for (const c of controls) {
+      const r = toCssRect(job.info, c);
+      if (r) ctrlCss.push(r);
+    }
+    // 控件链（由内到外）插到快路径候选之前；全部为空时保持现状
+    if (ctrlCss.length) {
+      applyCandidates([...ctrlCss, ...lastFastCss]);
+    }
+  } catch {
+    // 控件查询失败保持快路径候选
+  } finally {
+    ctrlBusy = false;
+    if (ctrlPending) void runControls();
   }
 }
 
@@ -257,6 +346,7 @@ function applyInit(info: OverlayInit) {
   dragging.value = false;
   downHover = null;
   pickSeq++;
+  ctrlPending = null;
   clearPickSchedule();
   resetSnapState();
   readySent = false;
@@ -268,6 +358,14 @@ function applyInit(info: OverlayInit) {
   imgUrl.value = convertFileSrc(info.file, "lingo");
   // 兜底：图片加载异常时也要显示遮罩，避免窗口一直隐藏
   readyTimer = window.setTimeout(() => notifyReady(), 900);
+  // 首帧预探测：按触发截图时的光标位置直接出高亮，无需先移动鼠标
+  const fx = info.width / Math.max(window.innerWidth, 1);
+  const fy = info.height / Math.max(window.innerHeight, 1);
+  const cssX = (info.cursor_x - info.x) / fx;
+  const cssY = (info.cursor_y - info.y) / fy;
+  if (cssX >= 0 && cssY >= 0 && cssX < window.innerWidth && cssY < window.innerHeight) {
+    schedulePick(cssX, cssY);
+  }
 }
 
 onMounted(async () => {
@@ -334,6 +432,7 @@ function onMouseDown(e: MouseEvent) {
   downY = e.clientY;
   downHover = hoverRect.value;
   pickSeq++;
+  ctrlPending = null;
   clearPickSchedule();
   startX.value = e.clientX;
   startY.value = e.clientY;
@@ -353,6 +452,7 @@ function onMouseMove(e: MouseEvent) {
 function onMouseLeave() {
   if (dragging.value) return;
   pickSeq++;
+  ctrlPending = null;
   clearPickSchedule();
   resetCandidates();
 }

@@ -6,6 +6,7 @@ import type {
   HistoryItem,
   ImageReq,
   OverlayInit,
+  PickCandidate,
   PickResult,
   PopupInit,
   Profile,
@@ -72,6 +73,25 @@ export const pickCandidatesAt = (
   invoke<PickResult | null>("pick_candidates_at", {
     px,
     py,
+    monX: mon.x,
+    monY: mon.y,
+    monW: mon.width,
+    monH: mon.height,
+  });
+
+// 异步查询光标处 UIA 控件候选（由内到外，超时返回空）
+export const pickControlsAt = (
+  px: number,
+  py: number,
+  mon: { x: number; y: number; width: number; height: number },
+  hwnd: number,
+  contentHwnd: number
+) =>
+  invoke<PickCandidate[]>("pick_controls_at", {
+    px,
+    py,
+    hwnd,
+    contentHwnd,
     monX: mon.x,
     monY: mon.y,
     monW: mon.width,

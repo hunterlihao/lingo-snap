@@ -91,6 +91,7 @@ pub fn run() {
             commands::export_diagnostics,
             commands::add_glossary,
             commands::pick_candidates_at,
+            commands::pick_controls_at,
             commands::repeat_last_shot,
             commands::delete_history_batch,
             commands::list_tts_voices,

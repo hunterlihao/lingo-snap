@@ -803,8 +803,9 @@ pub fn overlay_ready(window: tauri::WebviewWindow) {
         return;
     }
     let _ = window.show();
+    // 先确保顶层窗口真正切到前台，再让 WebView 内部获得键盘焦点（MoveFocus）
+    crate::windows::force_foreground(&window);
     let _ = window.set_focus();
-    // 同时聚焦 WebView 控件，确保鼠标/键盘输入立即生效
     let _ = window.as_ref().set_focus();
 }
 
@@ -1425,6 +1426,38 @@ pub async fn pick_candidates_at(
     .await
     .map_err(|e| format!("窗口探测失败：{}", e))?;
     Ok(res)
+}
+
+/// 异步查询光标处的 UIA 控件候选（由内到外）；超时则拉黑该窗口并返回空，
+/// 前端保持快路径的整窗/内容区候选即可
+#[tauri::command]
+pub async fn pick_controls_at(
+    state: State<'_, AppState>,
+    px: i32,
+    py: i32,
+    hwnd: i64,
+    content_hwnd: i64,
+    mon_x: i32,
+    mon_y: i32,
+    mon_w: i32,
+    mon_h: i32,
+) -> Result<Vec<crate::window_pick::PickCandidate>, String> {
+    let enabled = state.config.lock().ui.window_snap;
+    if !enabled || hwnd == 0 || mon_w <= 0 || mon_h <= 0 {
+        return Ok(Vec::new());
+    }
+    let timeout = std::time::Duration::from_millis(crate::window_pick::CONTROL_TIMEOUT_MS);
+    let task = tokio::task::spawn_blocking(move || {
+        crate::window_pick::pick_controls_at(px, py, hwnd, content_hwnd, mon_x, mon_y, mon_w, mon_h)
+    });
+    match tokio::time::timeout(timeout, task).await {
+        Ok(Ok(list)) => Ok(list),
+        Ok(Err(e)) => Err(format!("控件探测失败：{}", e)),
+        Err(_) => {
+            crate::window_pick::block_controls(hwnd);
+            Ok(Vec::new())
+        }
+    }
 }
 
 // ============ 配置导入导出 ============

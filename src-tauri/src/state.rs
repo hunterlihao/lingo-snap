@@ -67,6 +67,11 @@ pub struct OverlayInit {
     pub width: u32,
     pub height: u32,
     pub mode: String,
+    /// 截图触发时的全局光标位置（物理像素），用于遮罩首帧预探测
+    #[serde(default)]
+    pub cursor_x: i32,
+    #[serde(default)]
+    pub cursor_y: i32,
 }
 
 /// 全局状态

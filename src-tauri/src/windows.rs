@@ -341,6 +341,49 @@ fn disable_window_transitions(win: &tauri::WebviewWindow) {
 #[cfg(not(windows))]
 fn disable_window_transitions(_win: &tauri::WebviewWindow) {}
 
+/// 强制将窗口带到前台：避免仅 show() 时前台焦点仍留在其它窗口，
+/// 导致 Esc/Tab 等键盘交互无响应（包含前台锁失败后的 AttachThreadInput 兜底）
+#[cfg(windows)]
+pub fn force_foreground(win: &tauri::WebviewWindow) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, SetForegroundWindow,
+        ShowWindow, SW_SHOW,
+    };
+
+    let Ok(h) = win.hwnd() else {
+        return;
+    };
+    let hwnd = HWND(h.0);
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        if GetForegroundWindow() != hwnd {
+            let _ = SetForegroundWindow(hwnd);
+        }
+        if GetForegroundWindow() != hwnd {
+            let my_tid = GetCurrentThreadId();
+            let fg = GetForegroundWindow();
+            let fg_tid = if fg.0.is_null() {
+                0
+            } else {
+                GetWindowThreadProcessId(fg, None)
+            };
+            let attached = fg_tid != 0
+                && fg_tid != my_tid
+                && AttachThreadInput(my_tid, fg_tid, true).as_bool();
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetForegroundWindow(hwnd);
+            if attached {
+                let _ = AttachThreadInput(my_tid, fg_tid, false);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn force_foreground(_win: &tauri::WebviewWindow) {}
+
 /// 清理截图缓存文件、会话与 overlay 窗口
 pub fn cleanup_shots(app: &AppHandle) {
     close_overlays(app);
@@ -387,6 +430,11 @@ pub fn start_screenshot_flow(app: &AppHandle, mode: &str) {
     }
 
     let session_id: String = uuid::Uuid::new_v4().simple().to_string().chars().take(8).collect();
+    // 记录触发截图时的光标位置，让遮罩首帧就能按光标处预探测候选
+    let (cursor_x, cursor_y) = app
+        .cursor_position()
+        .map(|p| (p.x.round() as i32, p.y.round() as i32))
+        .unwrap_or((-1, -1));
     let mut files = Vec::new();
     let mut inits: Vec<(String, OverlayInit)> = Vec::new();
 
@@ -418,6 +466,8 @@ pub fn start_screenshot_flow(app: &AppHandle, mode: &str) {
                 width: m.width,
                 height: m.height,
                 mode: mode.to_string(),
+                cursor_x,
+                cursor_y,
             },
         ));
     }
